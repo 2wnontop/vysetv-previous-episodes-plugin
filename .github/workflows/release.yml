@@ -1,0 +1,273 @@
+name: Build Release (All Platforms)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.0.0)
+        required: false
+        default: v1.0.0
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: 3.47.1
+  UPSTREAM_URL: https://github.com/ayman700-UX/VyseTV.git
+
+jobs:
+  android:
+    name: Android & Android TV (.apk)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Prepare patched VyseTV
+        run: |
+          git clone --depth 1 "$UPSTREAM_URL" "$RUNNER_TEMP/VyseTV"
+          cp "$RUNNER_TEMP/VyseTV/lib/data/server_config.example.dart" "$RUNNER_TEMP/VyseTV/lib/data/server_config.dart"
+          git -C "$RUNNER_TEMP/VyseTV" apply --whitespace=nowarn "$GITHUB_WORKSPACE/previous-episodes.patch"
+      - name: Test and build APKs
+        working-directory: ${{ runner.temp }}/VyseTV
+        run: |
+          flutter pub get
+          flutter test test/previous_episodes_test.dart
+          flutter build apk --release --split-per-abi
+          mkdir -p "$RUNNER_TEMP/out"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$RUNNER_TEMP/out/VyseTV-prev-episodes-android-arm64.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "$RUNNER_TEMP/out/VyseTV-prev-episodes-android-armv7.apk"
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "$RUNNER_TEMP/out/VyseTV-prev-episodes-android-x86_64.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/out/*.apk
+
+  windows:
+    name: Windows x64 (.zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Prepare patched VyseTV
+        shell: pwsh
+        run: |
+          git -c core.autocrlf=false clone --depth 1 $env:UPSTREAM_URL "$env:RUNNER_TEMP\VyseTV"
+          Copy-Item "$env:RUNNER_TEMP\VyseTV\lib\data\server_config.example.dart" "$env:RUNNER_TEMP\VyseTV\lib\data\server_config.dart"
+          git -C "$env:RUNNER_TEMP\VyseTV" apply --whitespace=nowarn "$env:GITHUB_WORKSPACE\previous-episodes.patch"
+      - name: Install patched Windows engine and build
+        shell: pwsh
+        working-directory: ${{ runner.temp }}\VyseTV
+        run: |
+          flutter precache --windows
+          ./windows/tool/install-patched-engine.ps1
+          flutter pub get
+          flutter build windows --release
+          $stage = "$env:RUNNER_TEMP\VyseTV-win"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Get-ChildItem "build\windows\x64\runner\Release" | Where-Object {
+            $_.Extension -notin @(".lib", ".exp", ".pdb", ".ilk")
+          } | ForEach-Object {
+            Copy-Item $_.FullName $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\out" -Force | Out-Null
+          Compress-Archive -Path "$stage\*" -DestinationPath "$env:RUNNER_TEMP\out\VyseTV-prev-episodes-windows-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/out/VyseTV-prev-episodes-windows-x64.zip
+
+  macos:
+    name: macOS Universal (.dmg)
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Prepare patched VyseTV
+        run: |
+          git clone --depth 1 "$UPSTREAM_URL" "$RUNNER_TEMP/VyseTV"
+          cp "$RUNNER_TEMP/VyseTV/lib/data/server_config.example.dart" "$RUNNER_TEMP/VyseTV/lib/data/server_config.dart"
+          git -C "$RUNNER_TEMP/VyseTV" apply --whitespace=nowarn "$GITHUB_WORKSPACE/previous-episodes.patch"
+      - name: Build universal DMG
+        working-directory: ${{ runner.temp }}/VyseTV
+        run: |
+          flutter config --enable-swift-package-manager
+          B=packages/torrserver_flutter/binaries
+          D=packages/torrserver_flutter/macos/bin
+          if [ -f "$B/torrserver-darwin-arm64.tar.gz" ] && [ -f "$B/torrserver-darwin-amd64.tar.gz" ]; then
+            mkdir -p "$D/parts"
+            tar -xzf "$B/torrserver-darwin-arm64.tar.gz" -C "$D/parts"
+            tar -xzf "$B/torrserver-darwin-amd64.tar.gz" -C "$D/parts"
+            lipo -create "$D/parts/torrserver-darwin-arm64" "$D/parts/torrserver-darwin-amd64" -output "$D/torrserver"
+            rm -rf "$D/parts"
+            chmod 755 "$D/torrserver"
+            codesign --force --sign - "$D/torrserver"
+          fi
+          UD=packages/vyse_usenet/macos/bin
+          rm -rf "$UD" && mkdir -p "$UD"
+          unzip -o -q packages/vyse_usenet/binaries/vyse-usenet-darwin-universal.zip -d "$UD"
+          chmod 755 "$UD/vyse-usenet"
+          codesign --force --sign - "$UD/vyse-usenet"
+          flutter pub get
+          flutter build macos --config-only --release
+          xcodebuild -resolvePackageDependencies -workspace macos/Runner.xcworkspace -scheme Runner
+          flutter build macos --release
+          mkdir -p dmg-staging "$RUNNER_TEMP/out"
+          cp -R build/macos/Build/Products/Release/VyseTV.app dmg-staging/
+          ln -s /Applications dmg-staging/Applications
+          for attempt in 1 2 3 4 5; do
+            rm -f "$RUNNER_TEMP/out/VyseTV-prev-episodes-macos.dmg"
+            if hdiutil create -format ULMO -srcfolder dmg-staging -volname "VyseTV" "$RUNNER_TEMP/out/VyseTV-prev-episodes-macos.dmg"; then
+              break
+            fi
+            [ "$attempt" -eq 5 ] && exit 1
+            echo "hdiutil busy (attempt $attempt), retrying in 5s..."
+            sleep 5
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: ${{ runner.temp }}/out/VyseTV-prev-episodes-macos.dmg
+
+  ios:
+    name: iOS Unsigned (.ipa)
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Prepare patched VyseTV
+        run: |
+          git clone --depth 1 "$UPSTREAM_URL" "$RUNNER_TEMP/VyseTV"
+          cp "$RUNNER_TEMP/VyseTV/lib/data/server_config.example.dart" "$RUNNER_TEMP/VyseTV/lib/data/server_config.dart"
+          git -C "$RUNNER_TEMP/VyseTV" apply --whitespace=nowarn "$GITHUB_WORKSPACE/previous-episodes.patch"
+      - name: Build unsigned IPA
+        working-directory: ${{ runner.temp }}/VyseTV
+        run: |
+          flutter config --enable-swift-package-manager
+          rm -rf packages/vyse_usenet/ios/VyseUsenet-ios.xcframework
+          unzip -q packages/vyse_usenet/binaries/vyse-usenet-ios-arm64.xcframework.zip -d packages/vyse_usenet/ios/
+          flutter pub get
+          flutter build ios --config-only --release --no-codesign
+          xcodebuild -resolvePackageDependencies -workspace ios/Runner.xcworkspace -scheme Runner
+          flutter build ios --release --no-codesign
+          bash packages/vyse_usenet/tool/one_go_runtime.sh build/ios/iphoneos/Runner.app
+          mkdir -p Payload "$RUNNER_TEMP/out"
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry "$RUNNER_TEMP/out/VyseTV-prev-episodes-ios-unsigned.ipa" Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: ${{ runner.temp }}/out/VyseTV-prev-episodes-ios-unsigned.ipa
+
+  linux:
+    name: Linux (${{ matrix.appimage }} AppImage)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            channel: stable
+            triplet: x86_64-linux-gnu
+            appimage: x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            channel: master
+            triplet: aarch64-linux-gnu
+            appimage: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config zstd libgtk-3-dev liblzma-dev libstdc++-12-dev \
+            libepoxy-dev libegl-dev libgl-dev libwayland-dev wayland-protocols libxkbcommon-dev \
+            libasound2-dev libass-dev libfreetype-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev \
+            libgnutls28-dev libpipewire-0.3-dev libva-dev libvdpau-dev libx11-dev libxext-dev libxrandr-dev \
+            libxss-dev libxpresent-dev libpulse-dev libdbus-1-dev libdrm-dev libgbm-dev liblcms2-dev \
+            libxcursor-dev libxi-dev libevdev-dev libdisplay-info-dev libmujs-dev liblua5.2-dev \
+            libsecret-1-dev libjsoncpp-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good desktop-file-utils file
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: ${{ matrix.channel }}
+          cache: true
+      - name: Prepare patched VyseTV
+        run: |
+          git clone --depth 1 "$UPSTREAM_URL" "$RUNNER_TEMP/VyseTV"
+          cp "$RUNNER_TEMP/VyseTV/lib/data/server_config.example.dart" "$RUNNER_TEMP/VyseTV/lib/data/server_config.dart"
+          git -C "$RUNNER_TEMP/VyseTV" apply --whitespace=nowarn "$GITHUB_WORKSPACE/previous-episodes.patch"
+      - name: Build AppImage
+        working-directory: ${{ runner.temp }}/VyseTV
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          python3 scripts/fetch_linux_libmpv.py --dest libmpv-prefix
+          flutter pub get
+          PKG_CONFIG_PATH="$PWD/libmpv-prefix/lib/pkgconfig:$PWD/libmpv-prefix/lib/${{ matrix.triplet }}/pkgconfig" \
+            flutter build linux --release
+          B="build/linux/${{ matrix.arch }}/release/bundle"
+          LIBMPV_DIR=$(dirname "$(find libmpv-prefix -name 'libmpv.so' | head -1)")
+          cp -a "$LIBMPV_DIR"/libmpv.so* "$B/lib/"
+          cp -a libmpv-prefix/lib/libshaderc_shared.so* "$B/lib/" 2>/dev/null || true
+          bash linux/packaging/bundle-libs.sh "$B"
+          cp linux/packaging/vysetv.sh "$B/vysetv.sh"
+          chmod +x "$B/vysetv.sh"
+          [ -f "$B/lib/torrserver" ] && chmod 755 "$B/lib/torrserver"
+          bash linux/packaging/fetch-appimage-tools.sh "${{ matrix.arch }}" "$RUNNER_TEMP/appimage"
+          VERSION=$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' pubspec.yaml | head -1)
+          export VERSION
+          export APPIMAGETOOL="$RUNNER_TEMP/appimage/appimagetool"
+          export RUNTIME_FILE="$RUNNER_TEMP/appimage/runtime"
+          mkdir -p "$RUNNER_TEMP/out"
+          bash linux/packaging/build-appimage.sh "$B" "${{ matrix.arch }}" "$RUNNER_TEMP/out"
+          mv "$RUNNER_TEMP/out/VyseTV-${{ matrix.appimage }}.AppImage" "$RUNNER_TEMP/out/VyseTV-prev-episodes-linux-${{ matrix.appimage }}.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/VyseTV-prev-episodes-linux-${{ matrix.appimage }}.AppImage
+
+  publish:
+    name: Publish GitHub Release
+    needs: [android, windows, macos, ios, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || 'v1.0.0' }}
+        run: |
+          ls -lh release-assets/
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* -R "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" release-assets/* -R "${{ github.repository }}" \
+              --title "VyseTV Previous Episodes ($TAG)" \
+              --notes "Prebuilt VyseTV builds with the Previous Episodes patch applied (desktop, mobile, and TV D-pad UI). Built automatically from upstream VyseTV + previous-episodes.patch."
+          fi

@@ -31,7 +31,7 @@ Go back to earlier episodes in [VyseTV](https://github.com/ayman700-UX/VyseTV) w
 
 ## Quick Patch Script
 
-Already have VyseTV installed on **Mac**, **Windows**, or **Linux**? You don't need to uninstall or re-download the app. Run the script below and it updates your VyseTV in place without touching your watch history, settings, or addons. Whenever VyseTV releases an update later, just run it again.
+Already have VyseTV installed on **Mac**, **Windows**, or **Linux**? You don't need to uninstall or re-download the app. Run the script below and it updates your VyseTV in place without touching your watch history, settings, addons, or any other VyseTV plugins you installed. Whenever VyseTV releases an update later, just run it again.
 
 <details>
 <summary><b>Mac</b> (Terminal, requires Xcode from the App Store)</summary>
@@ -100,6 +100,6 @@ Because this is a community build and not signed by the official VyseTV devs, ac
 <details>
 <summary><b>Can I use this with the Defaults plugin too?</b></summary>
 
-Yes. Both `defaults.patch` and `previous-episodes.patch` apply together cleanly with `git apply --3way`.
+Yes. Just run both install scripts in any order. They save your active plugins and automatically keep both installed together without overwriting each other (pass `--remove` / `-Remove` later to remove one).
 
 </details>
